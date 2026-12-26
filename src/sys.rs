@@ -1,7 +1,7 @@
-//! Тонкая безопасная обёртка над Win32 API, необходимыми для работы с памятью.
-//! Используются только документированные функции (кроме NtSetSystemInformation —
-//! единственного способа очистить список ожидания, он используется так же,
-//! как в Mem Reduct и аналогах).
+//! Тонкая безопасная обёртка над Win32 API для работы с памятью и процессами.
+//! Используются документированные функции kernel32/advapi32/shell32, а также
+//! NtSetSystemInformation(SystemMemoryListInformation) — стандартный системный
+//! способ управления standby / modified list и рабочими наборами на Windows 10/11.
 
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
@@ -32,7 +32,15 @@ const TH32CS_SNAPPROCESS: u32 = 0x00000002;
 
 // --- Системная информация о памяти ---
 const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 0x50;
+pub const MEMORY_EMPTY_WORKING_SETS: u32 = 2;
+pub const MEMORY_FLUSH_MODIFIED_LIST: u32 = 3;
 pub const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+pub const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
+
+// --- FormatMessageW ---
+const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x00000100;
+const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x00001000;
+const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x00000200;
 
 // --- Консоль ---
 const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5; // (DWORD)-11
@@ -52,6 +60,24 @@ struct MemoryStatusEx {
     ullTotalVirtual: u64,
     ullAvailVirtual: u64,
     ullAvailExtendedVirtual: u64,
+}
+
+#[repr(C)]
+struct PerformanceInformation {
+    cb: u32,
+    CommitTotal: usize,
+    CommitLimit: usize,
+    CommitPeak: usize,
+    PhysicalTotal: usize,
+    PhysicalAvailable: usize,
+    SystemCache: usize,
+    KernelTotal: usize,
+    KernelPaged: usize,
+    KernelNonpaged: usize,
+    PageSize: usize,
+    HandleCount: u32,
+    ProcessCount: u32,
+    ThreadCount: u32,
 }
 
 #[repr(C)]
@@ -105,7 +131,12 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn CloseHandle(hObject: Handle) -> Bool;
     fn GetLastError() -> u32;
+    fn LocalFree(hMem: *mut c_void) -> *mut c_void;
     fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> Bool;
+    fn K32GetPerformanceInfo(
+        pPerformanceInformation: *mut PerformanceInformation,
+        cb: u32,
+    ) -> Bool;
     fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> Handle;
     fn Process32FirstW(hSnapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
     fn Process32NextW(hSnapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
@@ -121,6 +152,15 @@ unsafe extern "system" {
         maximum_file_cache_size: usize,
         flags: u32,
     ) -> Bool;
+    fn FormatMessageW(
+        dwFlags: u32,
+        lpSource: *const c_void,
+        dwMessageId: u32,
+        dwLanguageId: u32,
+        lpBuffer: *mut c_void,
+        nSize: u32,
+        Arguments: *const c_void,
+    ) -> u32;
     fn GetStdHandle(nStdHandle: u32) -> Handle;
     fn GetConsoleMode(hConsoleHandle: Handle, lpMode: *mut u32) -> Bool;
     fn SetConsoleMode(hConsoleHandle: Handle, dwMode: u32) -> Bool;
@@ -187,7 +227,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Снимок состояния физической памяти.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryStatus {
     pub total_phys: u64,
     pub avail_phys: u64,
@@ -200,6 +240,21 @@ impl MemoryStatus {
     pub fn used_phys(&self) -> u64 {
         self.total_phys.saturating_sub(self.avail_phys)
     }
+}
+
+/// Расширенная телеметрия памяти и ядра из K32GetPerformanceInfo.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PerfInfo {
+    pub commit_total: u64,
+    pub commit_limit: u64,
+    pub commit_peak: u64,
+    pub system_cache: u64,
+    pub kernel_total: u64,
+    pub kernel_paged: u64,
+    pub kernel_nonpaged: u64,
+    pub handle_count: u32,
+    pub process_count: u32,
+    pub thread_count: u32,
 }
 
 /// Возвращает текущее состояние физической памяти.
@@ -228,15 +283,53 @@ pub fn memory_status() -> Option<MemoryStatus> {
     })
 }
 
+/// Возвращает расширенные сведения о памяти, кэше и пулах ядра.
+pub fn performance_info() -> Option<PerfInfo> {
+    let mut p = PerformanceInformation {
+        cb: std::mem::size_of::<PerformanceInformation>() as u32,
+        CommitTotal: 0,
+        CommitLimit: 0,
+        CommitPeak: 0,
+        PhysicalTotal: 0,
+        PhysicalAvailable: 0,
+        SystemCache: 0,
+        KernelTotal: 0,
+        KernelPaged: 0,
+        KernelNonpaged: 0,
+        PageSize: 0,
+        HandleCount: 0,
+        ProcessCount: 0,
+        ThreadCount: 0,
+    };
+    let ok = unsafe { K32GetPerformanceInfo(&mut p, p.cb) };
+    if ok == 0 {
+        return None;
+    }
+    let page = p.PageSize as u64;
+    Some(PerfInfo {
+        commit_total: (p.CommitTotal as u64).saturating_mul(page),
+        commit_limit: (p.CommitLimit as u64).saturating_mul(page),
+        commit_peak: (p.CommitPeak as u64).saturating_mul(page),
+        system_cache: (p.SystemCache as u64).saturating_mul(page),
+        kernel_total: (p.KernelTotal as u64).saturating_mul(page),
+        kernel_paged: (p.KernelPaged as u64).saturating_mul(page),
+        kernel_nonpaged: (p.KernelNonpaged as u64).saturating_mul(page),
+        handle_count: p.HandleCount,
+        process_count: p.ProcessCount,
+        thread_count: p.ThreadCount,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
     pub working_set: u64,
+    pub private_commit: u64,
+    pub peak_working_set: u64,
 }
 
-/// Возвращает список процессов с размерами рабочих наборов, отсортированный
-/// по убыванию потребления памяти.
+/// Возвращает список процессов, отсортированный по убыванию рабочего набора.
 pub fn process_list() -> Vec<ProcessInfo> {
     let mut result = Vec::new();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -261,11 +354,13 @@ pub fn process_list() -> Vec<ProcessInfo> {
     while ok != 0 {
         let name_len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(260);
         let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
-        let ws = process_working_set(entry.th32ProcessID).unwrap_or(0);
+        let (ws, commit, peak) = process_memory(entry.th32ProcessID).unwrap_or((0, 0, 0));
         result.push(ProcessInfo {
             pid: entry.th32ProcessID,
             name,
             working_set: ws as u64,
+            private_commit: commit as u64,
+            peak_working_set: peak as u64,
         });
         ok = unsafe { Process32NextW(snapshot, &mut entry) };
     }
@@ -275,11 +370,8 @@ pub fn process_list() -> Vec<ProcessInfo> {
     result
 }
 
-/// Рабочий набор процесса в байтах.
-fn process_working_set(pid: u32) -> Option<usize> {
-    // Для счётчиков памяти нужны PROCESS_QUERY_INFORMATION и PROCESS_VM_READ;
-    // если процесс защищён, пробуем ограниченный доступ (хватает для части
-    // системных процессов).
+/// (WorkingSetSize, PagefileUsage, PeakWorkingSetSize) в байтах.
+fn process_memory(pid: u32) -> Option<(usize, usize, usize)> {
     let mut handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
     if handle.is_null() {
         handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -304,7 +396,11 @@ fn process_working_set(pid: u32) -> Option<usize> {
     if ok == 0 {
         None
     } else {
-        Some(counters.WorkingSetSize)
+        Some((
+            counters.WorkingSetSize,
+            counters.PagefileUsage,
+            counters.PeakWorkingSetSize,
+        ))
     }
 }
 
@@ -329,8 +425,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// Включает привилегию в токене текущего процесса. Возвращает true, если она
-/// реально назначена (для этого процесс должен быть запущен от администратора).
+/// Включает привилегию в токене текущего процесса.
 pub fn enable_privilege(name: &str) -> bool {
     let name_w = wide(name);
     unsafe {
@@ -374,8 +469,7 @@ pub fn enable_privilege(name: &str) -> bool {
     }
 }
 
-/// Очищает рабочий набор процесса. Страницы вытесняются в список ожидания
-/// (или файл подкачки), данные процесса не теряются.
+/// Очищает рабочий набор конкретного процесса.
 pub fn empty_working_set(pid: u32) -> Result<(), u32> {
     unsafe {
         let handle = OpenProcess(
@@ -393,20 +487,18 @@ pub fn empty_working_set(pid: u32) -> Result<(), u32> {
     }
 }
 
-/// Минимизирует рабочий набор кэша системных файлов.
-/// Требует привилегию SeIncreaseQuotaPrivilege.
+/// Минимизирует рабочий набор кэша системных файлов (нужна SeIncreaseQuotaPrivilege).
 pub fn clear_system_file_cache() -> Result<(), u32> {
-    let minus_one = usize::MAX; // (SIZE_T)-1
+    let minus_one = usize::MAX;
     unsafe {
         let ok = SetSystemFileCacheSize(minus_one, minus_one, 0);
         if ok == 0 { Err(GetLastError()) } else { Ok(()) }
     }
 }
 
-/// Очищает список ожидания (standby list) — кэшированные страницы, которые
-/// ОС держит «на всякий случай». Требует SeProfileSingleProcessPrivilege.
-pub fn purge_standby_list() -> Result<(), NtStatus> {
-    let mut command = MEMORY_PURGE_STANDBY_LIST;
+/// Выполняет команду над списками памяти ядра (нужна SeProfileSingleProcessPrivilege).
+pub fn memory_list_command(cmd: u32) -> Result<(), NtStatus> {
+    let mut command = cmd;
     let status = unsafe {
         NtSetSystemInformation(
             SYSTEM_MEMORY_LIST_INFORMATION,
@@ -417,12 +509,15 @@ pub fn purge_standby_list() -> Result<(), NtStatus> {
     if status >= 0 { Ok(()) } else { Err(status) }
 }
 
-/// Перезапускает текущий исполняемый файл с повышенными правами (UAC).
-/// При успехе возвращает true — вызывающий процесс должен завершиться.
+/// Перезапускает текущий исполняемый файл с повышенными правами (UAC),
+/// сохраняя рабочую директорию.
 pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("не удалось определить путь к программе: {e}"))?;
     let exe_w = wide(&exe.to_string_lossy());
+    let dir_w = exe
+        .parent()
+        .map(|d| wide(&d.to_string_lossy()));
     let verb_w = wide("runas");
     let args_w = if args.is_empty() {
         None
@@ -436,7 +531,7 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
             verb_w.as_ptr(),
             exe_w.as_ptr(),
             args_w.as_ref().map_or(std::ptr::null(), |a| a.as_ptr()),
-            std::ptr::null(),
+            dir_w.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
@@ -444,7 +539,6 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     if code > 32 {
         Ok(())
     } else {
-        // Коды <= 32 — ошибки ShellExecute; 5 — отказ UAC / недостаточно прав.
         Err(format!(
             "ShellExecuteW вернул код {code} (возможно, запрос UAC отклонён)"
         ))
@@ -452,10 +546,9 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
 }
 
 /// Включает поддержку ANSI-последовательностей и UTF-8 в текущей консоли.
-/// Возвращает true, если цвета (VT) доступны.
 pub fn init_console() -> bool {
     unsafe {
-        let title = wide("RAM Restore — очистка оперативной памяти");
+        let title = wide("RAM Restore 0.2 — очистка оперативной памяти");
         SetConsoleTitleW(title.as_ptr());
 
         let handle = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -464,25 +557,68 @@ pub fn init_console() -> bool {
         }
         let mut mode: u32 = 0;
         if GetConsoleMode(handle, &mut mode) == 0 {
-            // Вывод перенаправлен в файл или канал: ANSI-цвета не нужны.
             return false;
         }
 
-        SetConsoleOutputCP(65001); // CP_UTF8
+        SetConsoleOutputCP(65001);
         SetConsoleCP(65001);
         SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
     }
 }
 
-/// Описание ошибки Win32 по коду (через FormatMessageW невозможно без ещё
-/// одной обёртки, поэтому для известных кодов даём понятный текст).
+/// Возвращает системное описание ошибки Win32 через FormatMessageW,
+/// с понятным запасом для типовых кодов.
 pub fn win32_error_text(code: u32) -> String {
-    let text = match code {
+    let fallback = match code {
         5 => "доступ запрещён (нужны права администратора)",
         87 => "неверный параметр",
         1314 => "привилегия не назначена (нужны права администратора)",
         0 => "неизвестная ошибка",
-        _ => return format!("код ошибки {code}"),
+        _ => "",
     };
-    text.to_string()
+
+    let mut buffer: *mut u16 = std::ptr::null_mut();
+    let len = unsafe {
+        FormatMessageW(
+            FORMAT_MESSAGE_ALLOCATE_BUFFER
+                | FORMAT_MESSAGE_FROM_SYSTEM
+                | FORMAT_MESSAGE_IGNORE_INSERTS,
+            std::ptr::null(),
+            code,
+            0,
+            (&mut buffer as *mut *mut u16).cast(),
+            0,
+            std::ptr::null(),
+        )
+    };
+
+    if len > 0 && !buffer.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
+        let text = String::from_utf16_lossy(slice)
+            .trim()
+            .replace(['\r', '\n'], " ");
+        unsafe { LocalFree(buffer.cast()) };
+        if !text.is_empty() {
+            return format!("{text} (код {code})");
+        }
+    }
+
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        format!("код ошибки {code}")
+    }
+}
+
+/// Человекочитаемое описание распространённых кодов NTSTATUS.
+pub fn ntstatus_text(status: NtStatus) -> String {
+    let code = status as u32;
+    let desc = match code {
+        0xC0000003 => "неверный класс системной информации (STATUS_INVALID_INFO_CLASS)",
+        0xC000000D => "неверный параметр (STATUS_INVALID_PARAMETER)",
+        0xC0000022 => "доступ запрещён (STATUS_ACCESS_DENIED)",
+        0xC0000061 => "привилегия не удерживается (STATUS_PRIVILEGE_NOT_HELD)",
+        _ => return format!("NTSTATUS 0x{code:08X}"),
+    };
+    format!("{desc} [0x{code:08X}]")
 }
